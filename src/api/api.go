@@ -3,13 +3,16 @@ package api
 import (
 	"bytes"
 	"encoding/base64"
+	"fmt"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
 	"image/png"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -17,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"text/template"
 	"time"
 	"github.com/gin-gonic/gin"
@@ -110,6 +114,38 @@ type SimplePayload struct {
 	Time int64  `json:"t"`
 }
 
+// sharedAddressSpace is the carrier-grade NAT range, also used by overlay
+// networks, which netip.Addr.IsPrivate does not cover.
+var sharedAddressSpace = netip.MustParsePrefix("100.64.0.0/10")
+
+// publicOnly is a net.Dialer control function that rejects every address that is
+// not a public unicast address. It sees addresses after name resolution.
+func publicOnly(_, address string, _ syscall.RawConn) error {
+	addrPort, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return err
+	}
+	ip := addrPort.Addr().Unmap()
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() || sharedAddressSpace.Contains(ip) {
+		return fmt.Errorf("refusing non-public address %s", ip)
+	}
+	return nil
+}
+
+// iconTransport connects to public addresses only, for host names and redirect
+// targets too.
+var iconTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	// Through a proxy, the dialer would only see the proxy's address.
+	t.Proxy = nil
+	t.DialContext = (&net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   publicOnly,
+	}).DialContext
+	return t
+}()
+
 // fetchIcon attempts to fetch and convert an icon from a URL
 func fetchIcon(targetURL string) (string, error) {
 	// Parse the target URL
@@ -139,6 +175,7 @@ func fetchIcon(targetURL string) (string, error) {
 
 	// Create HTTP client with redirect following and timeout
 	client := &http.Client{
+		Transport: iconTransport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return nil // Follow redirects
 		},
